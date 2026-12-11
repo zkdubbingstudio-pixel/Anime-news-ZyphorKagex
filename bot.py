@@ -788,6 +788,11 @@ async def main():
         me = await userbot.get_me()
         if resolved_owner_id is None and me:
             resolved_owner_id = me.id
+        try:
+            async for _ in userbot.get_dialogs(limit=20):
+                pass
+        except Exception as dialog_exc:
+            print(f"Dialog warmup note: {dialog_exc}")
         userbot_ready = True
         print(f"USERBOT_CONNECTED (@{me.username or me.id})")
     except Exception as exc:
