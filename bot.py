@@ -83,11 +83,12 @@ API_HASH = get_required_env("API_HASH")
 SESSION_STRING = get_required_env("SESSION_STRING")
 BOT_TOKEN = get_required_env("BOT_TOKEN")
 
-# Optional: Sirf apni user ID daalein (agar khali rakha toh userbot apni khud ki ID use karega)
+PORT_RAW = get_env("PORT", "")
+PORT = int(PORT_RAW) if PORT_RAW.isdigit() else 0
+
 OWNER_ID_RAW = get_env("OWNER_ID", "")
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.lstrip("-").isdigit() else None
 
-# Optional: Kis chat/user ID ko bot alerts bheje (default: OWNER_ID / userbot self ID)
 ALERT_CHAT_RAW = get_env("ALERT_CHAT_ID", "")
 ALERT_CHAT_ID = int(ALERT_CHAT_RAW) if ALERT_CHAT_RAW.lstrip("-").isdigit() else None
 
@@ -329,7 +330,7 @@ async def send_clean_post(client, target_chat, message, caption_text: str) -> bo
     return False
 
 
-# --- BOT DM COMMANDS (Sab kuch Bot ke chat se) ---
+# --- BOT DM COMMANDS ---
 
 @controller_bot.on_message(filters.private & filters.command(["start", "help"], prefixes=["/", "."]))
 async def bot_cmd_help(client, message):
@@ -337,9 +338,8 @@ async def bot_cmd_help(client, message):
         return
     await message.reply_text(
         "🤖 **ZK Bot Control Panel**\n\n"
-        "Yahan aapko comments/messages ke alerts milenge aur aap yahin se commands chala sakte hain:\n\n"
         "• `/status` ya `.status`\n"
-        "• `/addsource -1001234567890` ya `.addsource ...`\n"
+        "• `/addsource -1001234567890`\n"
         "• `/delsource -1001234567890`\n"
         "• `/listsources`\n"
         "• `/addwatch -1001234567890`\n"
@@ -682,8 +682,32 @@ async def live_comment_alert_to_bot(client, message):
         print(f"Bot alert error: {exc}")
 
 
+async def _handle_health_client(reader, writer):
+    try:
+        await reader.read(1024)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK")
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+async def start_health_server():
+    if PORT <= 0:
+        return None
+    server = await asyncio.start_server(_handle_health_client, "0.0.0.0", PORT)
+    print(f"Health port listener active on 0.0.0.0:{PORT}")
+    return server
+
+
 async def main():
     global resolved_owner_id
+    server = await start_health_server()
     await userbot.start()
     await controller_bot.start()
 
@@ -692,10 +716,26 @@ async def main():
         resolved_owner_id = me.id
 
     print(f"Running Userbot (@{me.username or me.id}) + Bot Control...")
-    await idle()
+    try:
+        await idle()
+    finally:
+        for client in (controller_bot, userbot):
+            try:
+                if client.is_connected:
+                    await client.stop()
+            except Exception as exc:
+                print(f"Stop warning: {exc}")
 
-    await controller_bot.stop()
-    await userbot.stop()
+        if server is not None:
+            server.close()
+            await server.wait_closed()
+
+        loop = asyncio.get_running_loop()
+        pending = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task(loop) and not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 if __name__ == "__main__":
