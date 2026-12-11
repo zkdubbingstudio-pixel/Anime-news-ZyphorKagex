@@ -97,14 +97,9 @@ CONFIG_FILE = "zk_userbot_config.json"
 DEFAULT_SOURCES = parse_channel_list(get_env("SOURCE_CHANNELS", ""))
 DEFAULT_WATCH_CHATS = parse_channel_list(get_env("COMMENT_WATCH_CHATS", ""))
 
-DEFAULT_GENERAL_TARGET = (
-    parse_channel_id_or_name(get_env("GENERAL_TARGET_CHANNEL", "-1005917934194"))
-    or -1005917934194
-)
-DEFAULT_HINDI_TARGET = (
-    parse_channel_id_or_name(get_env("HINDI_TARGET_CHANNEL", "-1005665035817"))
-    or -1005665035817
-)
+# Default target channels (update anytime via /setgeneral and /sethindi)
+DEFAULT_GENERAL_TARGET = parse_channel_id_or_name(get_env("GENERAL_TARGET_CHANNEL", ""))
+DEFAULT_HINDI_TARGET = parse_channel_id_or_name(get_env("HINDI_TARGET_CHANNEL", ""))
 
 GENERAL_USERNAME = get_env("GENERAL_USERNAME", "zyphorkagex").lstrip("@")
 HINDI_USERNAME = get_env("HINDI_USERNAME", "zyphorkagex").lstrip("@")
@@ -164,12 +159,16 @@ def load_config() -> dict:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
                 if isinstance(saved.get("sources"), list):
-                    data["sources"] = saved["sources"]
+                    data["sources"] = [
+                        x for x in saved["sources"] if x != -1003623518540
+                    ]
                 if isinstance(saved.get("watch_chats"), list):
-                    data["watch_chats"] = saved["watch_chats"]
-                if saved.get("general_target"):
+                    data["watch_chats"] = [
+                        x for x in saved["watch_chats"] if x != -1003623518540
+                    ]
+                if saved.get("general_target") and saved.get("general_target") != -1003623518540:
                     data["general_target"] = saved["general_target"]
-                if saved.get("hindi_target"):
+                if saved.get("hindi_target") and saved.get("hindi_target") != -1003623518540:
                     data["hindi_target"] = saved["hindi_target"]
                 if isinstance(saved.get("cut_keywords"), list):
                     data["cut_keywords"] = saved["cut_keywords"]
@@ -189,7 +188,12 @@ def save_config(cfg: dict) -> None:
 config = load_config()
 recent_general_posts = []
 recent_hindi_posts = []
-stats = {"general_sent": 0, "hindi_sent": 0, "replies_sent": 0, "alerts_sent": 0}
+stats = {
+    "general_sent": 0,
+    "hindi_sent": 0,
+    "replies_sent": 0,
+    "alerts_sent": 0,
+}
 resolved_owner_id = OWNER_ID
 
 userbot = Client(
@@ -300,6 +304,8 @@ def format_caption(text: str, footer: str) -> str:
 
 
 async def send_clean_post(client, target_chat, message, caption_text: str) -> bool:
+    if not target_chat:
+        return False
     if message.photo:
         await client.send_photo(
             chat_id=target_chat,
@@ -330,28 +336,36 @@ async def send_clean_post(client, target_chat, message, caption_text: str) -> bo
     return False
 
 
+WELCOME_AND_COMMANDS_TEXT = (
+    "🌸 **Swagat Hai Ani Zyphor Control Panel Mein!** 🌸\n\n"
+    "Yahan se aap apne **Anime News Router** aur **Live Comments / Replies** ko "
+    "seedha is Bot DM se manage kar sakte hain (Saved Messages ki zaroorat nahi).\n\n"
+    "📋 **Saare Commands:**\n"
+    "• `/start` ya `/help` — Welcome message aur commands list\n"
+    "• `/status` — Bot, channels, keywords aur stats dekhein\n"
+    "• `/setgeneral <id_ya_@username>` — General anime news channel set karein\n"
+    "• `/sethindi <id_ya_@username>` — Hindi anime news channel set karein\n"
+    "• `/addsource <id_ya_@username>` — News source channel add karein\n"
+    "• `/delsource <id_ya_@username>` — News source channel hatayein\n"
+    "• `/listsources` — Saare sources aur watch chats dekhein\n"
+    "• `/addwatch <id_ya_@username>` — Comment/chat monitor list mein add karein\n"
+    "• `/delwatch <id_ya_@username>` — Comment/chat monitor list se hatayein\n"
+    "• `/addad <keyword>` — Promo/ad cut keyword add karein\n"
+    "• `/delad <keyword>` — Promo/ad cut keyword hatayein\n"
+    "• `/comments <chat_id_ya_@username>` — Kisi chat/group ke latest messages dekhein\n"
+    "• `/reply <link_ya_chat_id> [msg_id] <text>` — Userbot ke zariye reply/comment bhejein\n"
+    "• `/delreply <chat_id_ya_link> [msg_id]` — Userbot ka bheja message delete karein\n\n"
+    "💡 *Tip: Sabhi commands `/` ya `.` dono ke saath kaam karte hain.*"
+)
+
+
 # --- BOT DM COMMANDS ---
 
 @controller_bot.on_message(filters.private & filters.command(["start", "help"], prefixes=["/", "."]))
 async def bot_cmd_help(client, message):
     if not is_owner(message):
         return
-    await message.reply_text(
-        "🤖 **ZK Bot Control Panel**\n\n"
-        "• `/status` ya `.status`\n"
-        "• `/addsource -1001234567890`\n"
-        "• `/delsource -1001234567890`\n"
-        "• `/listsources`\n"
-        "• `/addwatch -1001234567890`\n"
-        "• `/delwatch -1001234567890`\n"
-        "• `/addad rainbet`\n"
-        "• `/delad rainbet`\n"
-        "• `/setgeneral -1005917934194`\n"
-        "• `/sethindi -1005665035817`\n"
-        "• `/comments -1001234567890`\n"
-        "• `/reply https://t.me/... Aapka comment`\n"
-        "• `/reply -1001234567890 45 Aapka comment`"
-    )
+    await message.reply_text(WELCOME_AND_COMMANDS_TEXT)
 
 
 @controller_bot.on_message(filters.private & filters.command(["addsource"], prefixes=["/", "."]))
@@ -360,7 +374,7 @@ async def bot_cmd_add_source(client, message):
         return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.reply_text("❌ Use: `/addsource -1001234567890`")
+        await message.reply_text("❌ Use: `/addsource -1001234567890` ya `/addsource @channel`")
         return
     items = parse_channel_list(parts[1])
     if not items:
@@ -484,7 +498,7 @@ async def bot_cmd_set_general(client, message):
         return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.reply_text("❌ Use: `/setgeneral -1005917934194`")
+        await message.reply_text("❌ Use: `/setgeneral -1001234567890` ya `/setgeneral @username`")
         return
     parsed = parse_channel_id_or_name(parts[1])
     if not parsed:
@@ -501,7 +515,7 @@ async def bot_cmd_set_hindi(client, message):
         return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.reply_text("❌ Use: `/sethindi -1005665035817`")
+        await message.reply_text("❌ Use: `/sethindi -1001234567890` ya `/sethindi @username`")
         return
     parsed = parse_channel_id_or_name(parts[1])
     if not parsed:
@@ -583,15 +597,50 @@ async def bot_cmd_reply_comment(client, message):
         return
 
     try:
-        await userbot.send_message(
+        sent_msg = await userbot.send_message(
             chat_id=target_chat,
             text=reply_text,
             reply_to_message_id=msg_id,
         )
         stats["replies_sent"] += 1
-        await message.reply_text(f"✅ Comment/reply sent via userbot in `{target_chat}` (Msg `{msg_id}`).")
+        await message.reply_text(
+            f"✅ Reply sent in `{target_chat}` (To Msg `{msg_id}`, Sent ID `{sent_msg.id}`)."
+        )
     except Exception as exc:
         await message.reply_text(f"❌ Reply error: `{exc}`")
+
+
+@controller_bot.on_message(filters.private & filters.command(["delreply"], prefixes=["/", "."]))
+async def bot_cmd_del_reply(client, message):
+    if not is_owner(message):
+        return
+    raw_parts = message.text.split()
+    if len(raw_parts) < 2:
+        await message.reply_text(
+            "❌ Use:\n"
+            "• `/delreply https://t.me/c/1234567890/45/67`\n"
+            "• `/delreply -1001234567890 67`"
+        )
+        return
+
+    first_arg = raw_parts[1]
+    if first_arg.startswith("http://") or first_arg.startswith("https://"):
+        target_chat, msg_id = parse_reply_target(first_arg)
+    else:
+        if len(raw_parts) < 3:
+            await message.reply_text("❌ Use: `/delreply -1001234567890 67`")
+            return
+        target_chat, msg_id = parse_reply_target(first_arg, raw_parts[2])
+
+    if not target_chat or not msg_id:
+        await message.reply_text("❌ Link ya chat ID + Msg ID galat hai.")
+        return
+
+    try:
+        await userbot.delete_messages(chat_id=target_chat, message_ids=[msg_id])
+        await message.reply_text(f"🗑️ Deleted message `{msg_id}` in `{target_chat}`.")
+    except Exception as exc:
+        await message.reply_text(f"❌ Delete error: `{exc}`")
 
 
 @controller_bot.on_message(filters.private & filters.command(["status"], prefixes=["/", "."]))
@@ -599,11 +648,11 @@ async def bot_cmd_status(client, message):
     if not is_owner(message):
         return
     await message.reply_text(
-        f"🤖 **ZK Userbot + Bot Control Status**\n\n"
+        f"🤖 **Ani Zyphor Status**\n\n"
         f"📡 Sources: `{len(config['sources'])}`\n"
         f"💬 Watch Chats: `{len(config['watch_chats'])}`\n"
-        f"🌐 General Channel: `{config['general_target']}`\n"
-        f"🇮🇳 Hindi Channel: `{config['hindi_target']}`\n"
+        f"🌐 General Channel: `{config['general_target'] or 'Not Set'}`\n"
+        f"🇮🇳 Hindi Channel: `{config['hindi_target'] or 'Not Set'}`\n"
         f"✂️ Cut Keywords: `{', '.join(config['cut_keywords'])}`\n"
         f"📤 Sent: General `{stats['general_sent']}` | Hindi `{stats['hindi_sent']}` | Replies `{stats['replies_sent']}`\n"
         f"🔔 Bot Alerts: `{stats['alerts_sent']}`"
@@ -622,15 +671,18 @@ async def route_anime_news(client, message):
         return
 
     if is_hindi_anime_news(raw_text):
-        target_chat = config["hindi_target"]
+        target_chat = config.get("hindi_target")
         footer = HINDI_FOOTER
         history = recent_hindi_posts
         stat_key = "hindi_sent"
     else:
-        target_chat = config["general_target"]
+        target_chat = config.get("general_target")
         footer = GENERAL_FOOTER
         history = recent_general_posts
         stat_key = "general_sent"
+
+    if not target_chat:
+        return
 
     if is_duplicate(raw_text, history):
         return
@@ -685,7 +737,9 @@ async def live_comment_alert_to_bot(client, message):
 async def _handle_health_client(reader, writer):
     try:
         await reader.read(1024)
-        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK")
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK"
+        )
         await writer.drain()
     except Exception:
         pass
@@ -711,11 +765,14 @@ async def main():
     await userbot.start()
     await controller_bot.start()
 
-    me = await userbot.get_me()
-    if resolved_owner_id is None:
-        resolved_owner_id = me.id
+    try:
+        me = await userbot.get_me()
+        if resolved_owner_id is None and me:
+            resolved_owner_id = me.id
+        print(f"Running Userbot (@{me.username or me.id}) + Bot Control...")
+    except Exception as exc:
+        print(f"Warning getting userbot profile: {exc}")
 
-    print(f"Running Userbot (@{me.username or me.id}) + Bot Control...")
     try:
         await idle()
     finally:
@@ -731,7 +788,11 @@ async def main():
             await server.wait_closed()
 
         loop = asyncio.get_running_loop()
-        pending = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task(loop) and not t.done()]
+        pending = [
+            t
+            for t in asyncio.all_tasks(loop)
+            if t is not asyncio.current_task(loop) and not t.done()
+        ]
         for task in pending:
             task.cancel()
         if pending:
