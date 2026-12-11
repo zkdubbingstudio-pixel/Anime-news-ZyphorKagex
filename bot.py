@@ -10,7 +10,7 @@ try:
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
-from pyrogram import Client, filters, idle
+from pyrogram import Client, filters, idle, utils
 
 
 def get_env(name: str, default: str = "") -> str:
@@ -45,12 +45,6 @@ def parse_channel_list(raw: str):
 
 
 def parse_reply_target(chat_or_link: str, msg_id_str: str | None = None):
-    """
-    Support karta hai:
-    - https://t.me/c/1234567890/45 (ya .../45/67)
-    - https://t.me/username/45 (ya .../45/67)
-    - Seedha chat_id + msg_id
-    """
     token = chat_or_link.strip()
 
     m_priv = re.match(r"^https?://t\.me/c/(\d+)/(\d+)(?:/(\d+))?", token)
@@ -78,6 +72,22 @@ def parse_reply_target(chat_or_link: str, msg_id_str: str | None = None):
     return target_chat, target_msg_id
 
 
+# Guard against invalid channel IDs in Pyrogram peer resolution
+_orig_get_peer_type = utils.get_peer_type
+
+
+def _safe_get_peer_type(peer_id: int) -> str:
+    try:
+        return _orig_get_peer_type(peer_id)
+    except ValueError:
+        if isinstance(peer_id, int) and peer_id < 0:
+            return "channel"
+        raise
+
+
+utils.get_peer_type = _safe_get_peer_type
+
+
 API_ID = int(get_required_env("API_ID"))
 API_HASH = get_required_env("API_HASH")
 SESSION_STRING = get_required_env("SESSION_STRING")
@@ -96,8 +106,6 @@ CONFIG_FILE = "zk_userbot_config.json"
 
 DEFAULT_SOURCES = parse_channel_list(get_env("SOURCE_CHANNELS", ""))
 DEFAULT_WATCH_CHATS = parse_channel_list(get_env("COMMENT_WATCH_CHATS", ""))
-
-# Default target channels (update anytime via /setgeneral and /sethindi)
 DEFAULT_GENERAL_TARGET = parse_channel_id_or_name(get_env("GENERAL_TARGET_CHANNEL", ""))
 DEFAULT_HINDI_TARGET = parse_channel_id_or_name(get_env("HINDI_TARGET_CHANNEL", ""))
 
@@ -159,16 +167,12 @@ def load_config() -> dict:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
                 if isinstance(saved.get("sources"), list):
-                    data["sources"] = [
-                        x for x in saved["sources"] if x != -1003623518540
-                    ]
+                    data["sources"] = saved["sources"]
                 if isinstance(saved.get("watch_chats"), list):
-                    data["watch_chats"] = [
-                        x for x in saved["watch_chats"] if x != -1003623518540
-                    ]
-                if saved.get("general_target") and saved.get("general_target") != -1003623518540:
+                    data["watch_chats"] = saved["watch_chats"]
+                if saved.get("general_target"):
                     data["general_target"] = saved["general_target"]
-                if saved.get("hindi_target") and saved.get("hindi_target") != -1003623518540:
+                if saved.get("hindi_target"):
                     data["hindi_target"] = saved["hindi_target"]
                 if isinstance(saved.get("cut_keywords"), list):
                     data["cut_keywords"] = saved["cut_keywords"]
@@ -195,6 +199,7 @@ stats = {
     "alerts_sent": 0,
 }
 resolved_owner_id = OWNER_ID
+userbot_ready = False
 
 userbot = Client(
     "zk_anime_userbot",
@@ -214,9 +219,9 @@ controller_bot = Client(
 
 
 def is_owner(message) -> bool:
-    if not message.from_user:
-        return False
     if resolved_owner_id is None:
+        return True
+    if not message.from_user:
         return True
     return message.from_user.id == resolved_owner_id
 
@@ -339,7 +344,7 @@ async def send_clean_post(client, target_chat, message, caption_text: str) -> bo
 WELCOME_AND_COMMANDS_TEXT = (
     "🌸 **Swagat Hai Ani Zyphor Control Panel Mein!** 🌸\n\n"
     "Yahan se aap apne **Anime News Router** aur **Live Comments / Replies** ko "
-    "seedha is Bot DM se manage kar sakte hain (Saved Messages ki zaroorat nahi).\n\n"
+    "seedha is Bot DM se manage kar sakte hain.\n\n"
     "📋 **Saare Commands:**\n"
     "• `/start` ya `/help` — Welcome message aur commands list\n"
     "• `/status` — Bot, channels, keywords aur stats dekhein\n"
@@ -354,12 +359,9 @@ WELCOME_AND_COMMANDS_TEXT = (
     "• `/delad <keyword>` — Promo/ad cut keyword hatayein\n"
     "• `/comments <chat_id_ya_@username>` — Kisi chat/group ke latest messages dekhein\n"
     "• `/reply <link_ya_chat_id> [msg_id] <text>` — Userbot ke zariye reply/comment bhejein\n"
-    "• `/delreply <chat_id_ya_link> [msg_id]` — Userbot ka bheja message delete karein\n\n"
-    "💡 *Tip: Sabhi commands `/` ya `.` dono ke saath kaam karte hain.*"
+    "• `/delreply <chat_id_ya_link> [msg_id]` — Userbot ka bheja message delete karein"
 )
 
-
-# --- BOT DM COMMANDS ---
 
 @controller_bot.on_message(filters.private & filters.command(["start", "help"], prefixes=["/", "."]))
 async def bot_cmd_help(client, message):
@@ -530,6 +532,9 @@ async def bot_cmd_set_hindi(client, message):
 async def bot_cmd_recent_comments(client, message):
     if not is_owner(message):
         return
+    if not userbot_ready:
+        await message.reply_text("⚠️ Userbot abhi connect nahi hua ya peer issue hai.")
+        return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
         await message.reply_text("❌ Use: `/comments -1001234567890`")
@@ -567,6 +572,9 @@ async def bot_cmd_recent_comments(client, message):
 @controller_bot.on_message(filters.private & filters.command(["reply"], prefixes=["/", "."]))
 async def bot_cmd_reply_comment(client, message):
     if not is_owner(message):
+        return
+    if not userbot_ready:
+        await message.reply_text("⚠️ Userbot abhi connect nahi hua.")
         return
     raw_parts = message.text.split()
     if len(raw_parts) < 3:
@@ -614,6 +622,9 @@ async def bot_cmd_reply_comment(client, message):
 async def bot_cmd_del_reply(client, message):
     if not is_owner(message):
         return
+    if not userbot_ready:
+        await message.reply_text("⚠️ Userbot abhi connect nahi hua.")
+        return
     raw_parts = message.text.split()
     if len(raw_parts) < 2:
         await message.reply_text(
@@ -649,6 +660,8 @@ async def bot_cmd_status(client, message):
         return
     await message.reply_text(
         f"🤖 **Ani Zyphor Status**\n\n"
+        f"🟢 Bot DM: `Online`\n"
+        f"👤 Userbot: `{'Connected' if userbot_ready else 'Limited/Error'}`\n"
         f"📡 Sources: `{len(config['sources'])}`\n"
         f"💬 Watch Chats: `{len(config['watch_chats'])}`\n"
         f"🌐 General Channel: `{config['general_target'] or 'Not Set'}`\n"
@@ -658,8 +671,6 @@ async def bot_cmd_status(client, message):
         f"🔔 Bot Alerts: `{stats['alerts_sent']}`"
     )
 
-
-# --- USERBOT AUTO NEWS ROUTER ---
 
 @userbot.on_message(filters.channel)
 async def route_anime_news(client, message):
@@ -697,8 +708,6 @@ async def route_anime_news(client, message):
     except Exception as exc:
         print(f"Upload error ({target_chat}): {exc}")
 
-
-# --- LIVE COMMENT ALERT SENT TO BOT DM ---
 
 @userbot.on_message(filters.group & ~filters.me)
 async def live_comment_alert_to_bot(client, message):
@@ -760,18 +769,22 @@ async def start_health_server():
 
 
 async def main():
-    global resolved_owner_id
+    global resolved_owner_id, userbot_ready
     server = await start_health_server()
-    await userbot.start()
+
     await controller_bot.start()
+    print("Controller Bot started...")
 
     try:
+        await userbot.start()
         me = await userbot.get_me()
         if resolved_owner_id is None and me:
             resolved_owner_id = me.id
-        print(f"Running Userbot (@{me.username or me.id}) + Bot Control...")
+        userbot_ready = True
+        print(f"Userbot connected (@{me.username or me.id})")
     except Exception as exc:
-        print(f"Warning getting userbot profile: {exc}")
+        userbot_ready = False
+        print(f"Userbot start warning (controller still active): {exc}")
 
     try:
         await idle()
