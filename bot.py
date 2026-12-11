@@ -45,6 +45,12 @@ def parse_channel_list(raw: str):
 
 
 def parse_reply_target(chat_or_link: str, msg_id_str: str | None = None):
+    """
+    Support karta hai:
+    - https://t.me/c/1234567890/45 (ya .../45/67)
+    - https://t.me/username/45 (ya .../45/67)
+    - Seedha chat_id + msg_id
+    """
     token = chat_or_link.strip()
 
     m_priv = re.match(r"^https?://t\.me/c/(\d+)/(\d+)(?:/(\d+))?", token)
@@ -72,7 +78,7 @@ def parse_reply_target(chat_or_link: str, msg_id_str: str | None = None):
     return target_chat, target_msg_id
 
 
-# Guard against invalid channel IDs in Pyrogram peer resolution
+# Safe fallback for Pyrogram peer resolution on unusual negative channel IDs
 _orig_get_peer_type = utils.get_peer_type
 
 
@@ -533,7 +539,7 @@ async def bot_cmd_recent_comments(client, message):
     if not is_owner(message):
         return
     if not userbot_ready:
-        await message.reply_text("⚠️ Userbot abhi connect nahi hua ya peer issue hai.")
+        await message.reply_text("⚠️ Userbot abhi connect nahi hua.")
         return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
@@ -773,7 +779,7 @@ async def main():
     server = await start_health_server()
 
     await controller_bot.start()
-    print("Controller Bot started...")
+    print("BOT_POLLING_STARTED")
 
     try:
         await userbot.start()
@@ -781,10 +787,10 @@ async def main():
         if resolved_owner_id is None and me:
             resolved_owner_id = me.id
         userbot_ready = True
-        print(f"Userbot connected (@{me.username or me.id})")
+        print(f"USERBOT_CONNECTED (@{me.username or me.id})")
     except Exception as exc:
         userbot_ready = False
-        print(f"Userbot start warning (controller still active): {exc}")
+        print(f"USERBOT_WARNING: {exc}")
 
     try:
         await idle()
