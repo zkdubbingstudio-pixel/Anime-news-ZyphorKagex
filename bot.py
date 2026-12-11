@@ -1,3 +1,5 @@
+print("=== NEW BOT.PY STARTED ===")
+
 import asyncio
 import json
 import os
