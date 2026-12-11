@@ -10,7 +10,7 @@ try:
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
-from pyrogram import Client, filters
+from pyrogram import Client, filters, idle
 
 
 def get_env(name: str, default: str = "") -> str:
@@ -81,6 +81,15 @@ def parse_reply_target(chat_or_link: str, msg_id_str: str | None = None):
 API_ID = int(get_required_env("API_ID"))
 API_HASH = get_required_env("API_HASH")
 SESSION_STRING = get_required_env("SESSION_STRING")
+BOT_TOKEN = get_required_env("BOT_TOKEN")
+
+# Optional: Sirf apni user ID daalein (agar khali rakha toh userbot apni khud ki ID use karega)
+OWNER_ID_RAW = get_env("OWNER_ID", "")
+OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.lstrip("-").isdigit() else None
+
+# Optional: Kis chat/user ID ko bot alerts bheje (default: OWNER_ID / userbot self ID)
+ALERT_CHAT_RAW = get_env("ALERT_CHAT_ID", "")
+ALERT_CHAT_ID = int(ALERT_CHAT_RAW) if ALERT_CHAT_RAW.lstrip("-").isdigit() else None
 
 CONFIG_FILE = "zk_userbot_config.json"
 
@@ -179,15 +188,36 @@ def save_config(cfg: dict) -> None:
 config = load_config()
 recent_general_posts = []
 recent_hindi_posts = []
-stats = {"general_sent": 0, "hindi_sent": 0, "replies_sent": 0}
+stats = {"general_sent": 0, "hindi_sent": 0, "replies_sent": 0, "alerts_sent": 0}
+resolved_owner_id = OWNER_ID
 
-app = Client(
+userbot = Client(
     "zk_anime_userbot",
     api_id=API_ID,
     api_hash=API_HASH,
     session_string=SESSION_STRING,
     in_memory=True,
 )
+
+controller_bot = Client(
+    "zk_controller_bot",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    bot_token=BOT_TOKEN,
+    in_memory=True,
+)
+
+
+def is_owner(message) -> bool:
+    if not message.from_user:
+        return False
+    if resolved_owner_id is None:
+        return True
+    return message.from_user.id == resolved_owner_id
+
+
+def get_alert_target():
+    return ALERT_CHAT_ID or resolved_owner_id
 
 
 def normalize_text(text: str) -> str:
@@ -299,17 +329,42 @@ async def send_clean_post(client, target_chat, message, caption_text: str) -> bo
     return False
 
 
-# --- USERBOT COMMANDS ---
+# --- BOT DM COMMANDS (Sab kuch Bot ke chat se) ---
 
-@app.on_message(filters.me & filters.command(["addsource"], prefixes=[".", "/"]))
-async def cmd_add_source(client, message):
+@controller_bot.on_message(filters.private & filters.command(["start", "help"], prefixes=["/", "."]))
+async def bot_cmd_help(client, message):
+    if not is_owner(message):
+        return
+    await message.reply_text(
+        "🤖 **ZK Bot Control Panel**\n\n"
+        "Yahan aapko comments/messages ke alerts milenge aur aap yahin se commands chala sakte hain:\n\n"
+        "• `/status` ya `.status`\n"
+        "• `/addsource -1001234567890` ya `.addsource ...`\n"
+        "• `/delsource -1001234567890`\n"
+        "• `/listsources`\n"
+        "• `/addwatch -1001234567890`\n"
+        "• `/delwatch -1001234567890`\n"
+        "• `/addad rainbet`\n"
+        "• `/delad rainbet`\n"
+        "• `/setgeneral -1005917934194`\n"
+        "• `/sethindi -1005665035817`\n"
+        "• `/comments -1001234567890`\n"
+        "• `/reply https://t.me/... Aapka comment`\n"
+        "• `/reply -1001234567890 45 Aapka comment`"
+    )
+
+
+@controller_bot.on_message(filters.private & filters.command(["addsource"], prefixes=["/", "."]))
+async def bot_cmd_add_source(client, message):
+    if not is_owner(message):
+        return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.edit_text("❌ Use: `.addsource -1001234567890`")
+        await message.reply_text("❌ Use: `/addsource -1001234567890`")
         return
     items = parse_channel_list(parts[1])
     if not items:
-        await message.edit_text("❌ Valid channel ID ya `@username` daalen.")
+        await message.reply_text("❌ Valid channel ID ya `@username` daalen.")
         return
     added = []
     for ch in items:
@@ -317,44 +372,50 @@ async def cmd_add_source(client, message):
             config["sources"].append(ch)
             added.append(str(ch))
     save_config(config)
-    await message.edit_text(
+    await message.reply_text(
         f"✅ Sources added: {', '.join(added) if added else 'Already added'}\n"
         f"📡 Total Sources: `{len(config['sources'])}`"
     )
 
 
-@app.on_message(filters.me & filters.command(["delsource"], prefixes=[".", "/"]))
-async def cmd_del_source(client, message):
+@controller_bot.on_message(filters.private & filters.command(["delsource"], prefixes=["/", "."]))
+async def bot_cmd_del_source(client, message):
+    if not is_owner(message):
+        return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.edit_text("❌ Use: `.delsource -1001234567890`")
+        await message.reply_text("❌ Use: `/delsource -1001234567890`")
         return
     target = parse_channel_id_or_name(parts[1])
     if target in config["sources"]:
         config["sources"].remove(target)
         save_config(config)
-        await message.edit_text(f"🗑️ Source removed: `{target}`")
+        await message.reply_text(f"🗑️ Source removed: `{target}`")
     else:
-        await message.edit_text(f"⚠️ `{target}` source list mein nahi mila.")
+        await message.reply_text(f"⚠️ `{target}` source list mein nahi mila.")
 
 
-@app.on_message(filters.me & filters.command(["listsources"], prefixes=[".", "/"]))
-async def cmd_list_sources(client, message):
+@controller_bot.on_message(filters.private & filters.command(["listsources"], prefixes=["/", "."]))
+async def bot_cmd_list_sources(client, message):
+    if not is_owner(message):
+        return
     sources = config.get("sources", [])
     watch_chats = config.get("watch_chats", [])
     src_txt = "\n".join(f"• `{s}`" for s in sources) if sources else "None"
     cmt_txt = "\n".join(f"• `{c}`" for c in watch_chats) if watch_chats else "All groups/discussions"
-    await message.edit_text(
+    await message.reply_text(
         f"📡 **Source Channels ({len(sources)}):**\n{src_txt}\n\n"
         f"💬 **Comment Watch Chats ({len(watch_chats)}):**\n{cmt_txt}"
     )
 
 
-@app.on_message(filters.me & filters.command(["addwatch"], prefixes=[".", "/"]))
-async def cmd_add_watch(client, message):
+@controller_bot.on_message(filters.private & filters.command(["addwatch"], prefixes=["/", "."]))
+async def bot_cmd_add_watch(client, message):
+    if not is_owner(message):
+        return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.edit_text("❌ Use: `.addwatch -1001234567890`")
+        await message.reply_text("❌ Use: `/addwatch -1001234567890`")
         return
     items = parse_channel_list(parts[1])
     added = []
@@ -363,99 +424,111 @@ async def cmd_add_watch(client, message):
             config["watch_chats"].append(ch)
             added.append(str(ch))
     save_config(config)
-    await message.edit_text(f"✅ Watch chat added: {', '.join(added) if added else 'Already added'}")
+    await message.reply_text(f"✅ Watch chat added: {', '.join(added) if added else 'Already added'}")
 
 
-@app.on_message(filters.me & filters.command(["delwatch"], prefixes=[".", "/"]))
-async def cmd_del_watch(client, message):
+@controller_bot.on_message(filters.private & filters.command(["delwatch"], prefixes=["/", "."]))
+async def bot_cmd_del_watch(client, message):
+    if not is_owner(message):
+        return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.edit_text("❌ Use: `.delwatch -1001234567890`")
+        await message.reply_text("❌ Use: `/delwatch -1001234567890`")
         return
     target = parse_channel_id_or_name(parts[1])
     if target in config["watch_chats"]:
         config["watch_chats"].remove(target)
         save_config(config)
-        await message.edit_text(f"🗑️ Watch chat removed: `{target}`")
+        await message.reply_text(f"🗑️ Watch chat removed: `{target}`")
     else:
-        await message.edit_text("⚠️ Watch chat list mein nahi mila.")
+        await message.reply_text("⚠️ Watch chat list mein nahi mila.")
 
 
-@app.on_message(filters.me & filters.command(["addad"], prefixes=[".", "/"]))
-async def cmd_add_ad(client, message):
+@controller_bot.on_message(filters.private & filters.command(["addad"], prefixes=["/", "."]))
+async def bot_cmd_add_ad(client, message):
+    if not is_owner(message):
+        return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.edit_text("❌ Use: `.addad rainbet`")
+        await message.reply_text("❌ Use: `/addad rainbet`")
         return
     kw = clean_line_for_match(parts[1])
     if kw and kw not in config["cut_keywords"]:
         config["cut_keywords"].append(kw)
         save_config(config)
-        await message.edit_text(f"✅ Cut keyword added: `{kw}`")
+        await message.reply_text(f"✅ Cut keyword added: `{kw}`")
     else:
-        await message.edit_text("⚠️ Keyword pehle se hai ya invalid hai.")
+        await message.reply_text("⚠️ Keyword pehle se hai ya invalid hai.")
 
 
-@app.on_message(filters.me & filters.command(["delad"], prefixes=[".", "/"]))
-async def cmd_del_ad(client, message):
+@controller_bot.on_message(filters.private & filters.command(["delad"], prefixes=["/", "."]))
+async def bot_cmd_del_ad(client, message):
+    if not is_owner(message):
+        return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.edit_text("❌ Use: `.delad rainbet`")
+        await message.reply_text("❌ Use: `/delad rainbet`")
         return
     kw = clean_line_for_match(parts[1])
     if kw in config["cut_keywords"]:
         config["cut_keywords"].remove(kw)
         save_config(config)
-        await message.edit_text(f"🗑️ Cut keyword removed: `{kw}`")
+        await message.reply_text(f"🗑️ Cut keyword removed: `{kw}`")
     else:
-        await message.edit_text("⚠️ Keyword nahi mila.")
+        await message.reply_text("⚠️ Keyword nahi mila.")
 
 
-@app.on_message(filters.me & filters.command(["setgeneral"], prefixes=[".", "/"]))
-async def cmd_set_general(client, message):
+@controller_bot.on_message(filters.private & filters.command(["setgeneral"], prefixes=["/", "."]))
+async def bot_cmd_set_general(client, message):
+    if not is_owner(message):
+        return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.edit_text("❌ Use: `.setgeneral -1005917934194`")
+        await message.reply_text("❌ Use: `/setgeneral -1005917934194`")
         return
     parsed = parse_channel_id_or_name(parts[1])
     if not parsed:
-        await message.edit_text("❌ Valid ID ya `@username` daalen.")
+        await message.reply_text("❌ Valid ID ya `@username` daalen.")
         return
     config["general_target"] = parsed
     save_config(config)
-    await message.edit_text(f"✅ General target updated: `{parsed}`")
+    await message.reply_text(f"✅ General target updated: `{parsed}`")
 
 
-@app.on_message(filters.me & filters.command(["sethindi"], prefixes=[".", "/"]))
-async def cmd_set_hindi(client, message):
+@controller_bot.on_message(filters.private & filters.command(["sethindi"], prefixes=["/", "."]))
+async def bot_cmd_set_hindi(client, message):
+    if not is_owner(message):
+        return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.edit_text("❌ Use: `.sethindi -1005665035817`")
+        await message.reply_text("❌ Use: `/sethindi -1005665035817`")
         return
     parsed = parse_channel_id_or_name(parts[1])
     if not parsed:
-        await message.edit_text("❌ Valid ID ya `@username` daalen.")
+        await message.reply_text("❌ Valid ID ya `@username` daalen.")
         return
     config["hindi_target"] = parsed
     save_config(config)
-    await message.edit_text(f"✅ Hindi target updated: `{parsed}`")
+    await message.reply_text(f"✅ Hindi target updated: `{parsed}`")
 
 
-@app.on_message(filters.me & filters.command(["comments"], prefixes=[".", "/"]))
-async def cmd_recent_comments(client, message):
+@controller_bot.on_message(filters.private & filters.command(["comments"], prefixes=["/", "."]))
+async def bot_cmd_recent_comments(client, message):
+    if not is_owner(message):
+        return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.edit_text("❌ Use: `.comments -1001234567890`")
+        await message.reply_text("❌ Use: `/comments -1001234567890`")
         return
 
     target_chat = parse_channel_id_or_name(parts[1])
     if not target_chat:
-        await message.edit_text("❌ Valid chat/discussion ID ya username daalen.")
+        await message.reply_text("❌ Valid chat/discussion ID ya username daalen.")
         return
 
     try:
         items = []
-        async for m in client.get_chat_history(target_chat, limit=6):
+        async for m in userbot.get_chat_history(target_chat, limit=6):
             user_label = (
                 m.from_user.first_name
                 if m.from_user
@@ -465,26 +538,28 @@ async def cmd_recent_comments(client, message):
             items.append(f"• `ID:{m.id}` | **{user_label}**: {snippet}")
 
         if not items:
-            await message.edit_text(f"📭 `{target_chat}` mein koi messages nahi mile.")
+            await message.reply_text(f"📭 `{target_chat}` mein koi messages nahi mile.")
             return
 
-        await message.edit_text(
+        await message.reply_text(
             f"💬 **Latest Messages in `{target_chat}`:**\n\n"
             + "\n".join(items)
-            + f"\n\nReply ke liye: `.reply {target_chat} <ID> Aapka text`"
+            + f"\n\nReply ke liye: `/reply {target_chat} <ID> Aapka text`"
         )
     except Exception as exc:
-        await message.edit_text(f"❌ Fetch error: `{exc}`")
+        await message.reply_text(f"❌ Fetch error: `{exc}`")
 
 
-@app.on_message(filters.me & filters.command(["reply"], prefixes=[".", "/"]))
-async def cmd_reply_comment(client, message):
+@controller_bot.on_message(filters.private & filters.command(["reply"], prefixes=["/", "."]))
+async def bot_cmd_reply_comment(client, message):
+    if not is_owner(message):
+        return
     raw_parts = message.text.split()
     if len(raw_parts) < 3:
-        await message.edit_text(
+        await message.reply_text(
             "❌ Use:\n"
-            "• `.reply https://t.me/channel/45 Aapka comment`\n"
-            "• `.reply -1001234567890 45 Aapka comment`"
+            "• `/reply https://t.me/channel/45 Aapka comment`\n"
+            "• `/reply -1001234567890 45 Aapka comment`"
         )
         return
 
@@ -494,47 +569,50 @@ async def cmd_reply_comment(client, message):
         reply_text = " ".join(raw_parts[2:]).strip()
     else:
         if len(raw_parts) < 4:
-            await message.edit_text("❌ Use: `.reply -1001234567890 45 Aapka comment`")
+            await message.reply_text("❌ Use: `/reply -1001234567890 45 Aapka comment`")
             return
         target_chat, msg_id = parse_reply_target(first_arg, raw_parts[2])
         reply_text = " ".join(raw_parts[3:]).strip()
 
     if not target_chat or not msg_id:
-        await message.edit_text("❌ Link ya chat ID + Msg ID galat hai.")
+        await message.reply_text("❌ Link ya chat ID + Msg ID galat hai.")
         return
 
     if not reply_text:
-        await message.edit_text("❌ Comment/reply text khali nahi ho sakta.")
+        await message.reply_text("❌ Comment/reply text khali nahi ho sakta.")
         return
 
     try:
-        await client.send_message(
+        await userbot.send_message(
             chat_id=target_chat,
             text=reply_text,
             reply_to_message_id=msg_id,
         )
         stats["replies_sent"] += 1
-        await message.edit_text(f"✅ Comment/reply sent in `{target_chat}` (Msg `{msg_id}`).")
+        await message.reply_text(f"✅ Comment/reply sent via userbot in `{target_chat}` (Msg `{msg_id}`).")
     except Exception as exc:
-        await message.edit_text(f"❌ Reply error: `{exc}`")
+        await message.reply_text(f"❌ Reply error: `{exc}`")
 
 
-@app.on_message(filters.me & filters.command(["status"], prefixes=[".", "/"]))
-async def cmd_status(client, message):
-    await message.edit_text(
-        f"🤖 **ZK Userbot Status**\n\n"
+@controller_bot.on_message(filters.private & filters.command(["status"], prefixes=["/", "."]))
+async def bot_cmd_status(client, message):
+    if not is_owner(message):
+        return
+    await message.reply_text(
+        f"🤖 **ZK Userbot + Bot Control Status**\n\n"
         f"📡 Sources: `{len(config['sources'])}`\n"
         f"💬 Watch Chats: `{len(config['watch_chats'])}`\n"
         f"🌐 General Channel: `{config['general_target']}`\n"
         f"🇮🇳 Hindi Channel: `{config['hindi_target']}`\n"
         f"✂️ Cut Keywords: `{', '.join(config['cut_keywords'])}`\n"
-        f"📤 Sent: General `{stats['general_sent']}` | Hindi `{stats['hindi_sent']}` | Replies `{stats['replies_sent']}`"
+        f"📤 Sent: General `{stats['general_sent']}` | Hindi `{stats['hindi_sent']}` | Replies `{stats['replies_sent']}`\n"
+        f"🔔 Bot Alerts: `{stats['alerts_sent']}`"
     )
 
 
-# --- AUTO NEWS ROUTER ---
+# --- USERBOT AUTO NEWS ROUTER ---
 
-@app.on_message(filters.channel)
+@userbot.on_message(filters.channel)
 async def route_anime_news(client, message):
     if not matches_channel_list(message.chat, config.get("sources", [])):
         return
@@ -568,14 +646,18 @@ async def route_anime_news(client, message):
         print(f"Upload error ({target_chat}): {exc}")
 
 
-# --- LIVE COMMENT ALERT IN SAVED MESSAGES ---
+# --- LIVE COMMENT ALERT SENT TO BOT DM ---
 
-@app.on_message(filters.group & ~filters.me)
-async def live_comment_alert(client, message):
+@userbot.on_message(filters.group & ~filters.me)
+async def live_comment_alert_to_bot(client, message):
     if not LIVE_COMMENT_ALERTS:
         return
     watch_list = config.get("watch_chats", [])
     if watch_list and not matches_channel_list(message.chat, watch_list):
+        return
+
+    target = get_alert_target()
+    if not target:
         return
 
     sender = (
@@ -587,16 +669,34 @@ async def live_comment_alert(client, message):
     chat_title = message.chat.title or str(message.chat.id)
 
     try:
-        await client.send_message(
-            "me",
-            f"💬 **{chat_title}** (`{message.chat.id}`)\n"
-            f"🆔 Msg: `{message.id}` | **{sender}**: {txt}\n"
-            f"Reply: `.reply {message.chat.id} {message.id} Aapka comment`",
+        await controller_bot.send_message(
+            chat_id=target,
+            text=(
+                f"💬 **{chat_title}** (`{message.chat.id}`)\n"
+                f"🆔 Msg: `{message.id}` | **{sender}**: {txt}\n"
+                f"Reply: `/reply {message.chat.id} {message.id} Aapka comment`"
+            ),
         )
+        stats["alerts_sent"] += 1
     except Exception as exc:
-        print(f"Alert error: {exc}")
+        print(f"Bot alert error: {exc}")
+
+
+async def main():
+    global resolved_owner_id
+    await userbot.start()
+    await controller_bot.start()
+
+    me = await userbot.get_me()
+    if resolved_owner_id is None:
+        resolved_owner_id = me.id
+
+    print(f"Running Userbot (@{me.username or me.id}) + Bot Control...")
+    await idle()
+
+    await controller_bot.stop()
+    await userbot.stop()
 
 
 if __name__ == "__main__":
-    print("ZK Anime Userbot starting...")
-    app.run()
+    asyncio.run(main())
