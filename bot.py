@@ -1,365 +1,250 @@
 import asyncio
 import json
 import os
+import random
 import re
-from difflib import SequenceMatcher
+from aiohttp import web
 
-try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
 
-from pyrogram import Client, filters, idle, utils
+from pyrogram import Client, filters
+from pyrogram.errors import FloodWait
 
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
+SESSION_STRING = os.environ["SESSION_STRING"]
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+OWNER_ID = int(os.environ["OWNER_ID"])
+PORT = int(os.environ.get("PORT", "8080"))
 
-def get_env(name: str, default: str = "") -> str:
-    return os.environ.get(name, default).strip()
-
-
-def get_required_env(name: str) -> str:
-    val = get_env(name, "")
-    if not val:
-        raise ValueError(f"Missing required environment variable: {name}")
-    return val
+CONFIG_FILE = "channels.json"
+BRAND_FOOTER = "\n\n— @ZyphorKagex | ZK Dubbing Studio"
 
 
-def parse_channel(raw: str):
-    val = raw.strip()
-    if not val:
-        return None
-    if val.lstrip("-").isdigit():
-        return int(val)
-    return val.lstrip("@").lower()
-
-
-def parse_channel_list(raw: str):
-    items = []
-    for part in raw.split(","):
-        parsed = parse_channel(part)
-        if parsed is not None and parsed not in items:
-            items.append(parsed)
-    return items
-
-
-# Pyrogram negative channel ID fallback
-_orig_get_peer_type = utils.get_peer_type
-
-
-def _safe_get_peer_type(peer_id: int) -> str:
-    try:
-        return _orig_get_peer_type(peer_id)
-    except ValueError:
-        if isinstance(peer_id, int) and peer_id < 0:
-            return "channel"
-        raise
-
-
-utils.get_peer_type = _safe_get_peer_type
-
-
-API_ID = int(get_required_env("API_ID"))
-API_HASH = get_required_env("API_HASH")
-SESSION_STRING = get_required_env("SESSION_STRING")
-BOT_TOKEN = get_required_env("BOT_TOKEN")
-
-PORT_RAW = get_env("PORT", "")
-PORT = int(PORT_RAW) if PORT_RAW.isdigit() else 0
-
-OWNER_ID_RAW = get_env("OWNER_ID", "")
-OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.lstrip("-").isdigit() else None
-
-HINDI_TARGET = -1005665035817
-GENERAL_TARGET = -1005917934194
-
-CONFIG_FILE = "news_sources_config.json"
-
-HINDI_KEYWORDS = [
-    "hindi dub",
-    "hindi dubbed",
-    "in hindi",
-    "hindi trailer",
-    "hindi teaser",
-    "hindi release",
-    "hindi voice",
-    "hindi cast",
-    "hindi me",
-    "hindi mein",
-    "crunchyroll hindi",
-    "muse india",
-    "sony yay",
-    "cartoon network india",
-]
-
-
-def load_sources() -> list:
-    sources = parse_channel_list(get_env("SOURCE_CHANNELS", ""))
+def load_config() -> dict:
     if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data.get("sources"), list):
-                    for s in data["sources"]:
-                        if s not in sources:
-                            sources.append(s)
-        except Exception as exc:
-            print(f"Load sources warning: {exc}")
-    return sources
+        with open(CONFIG_FILE, "r") as f:
+            data = json.load(f)
+            data.setdefault("sources", [])
+            data.setdefault("target", None)
+            return data
+
+    default_sources = [
+        int(x.strip())
+        for x in os.environ.get("SOURCE_CHANNELS", "").split(",")
+        if x.strip()
+    ]
+    default_target = os.environ.get("TARGET_CHANNEL")
+    return {
+        "sources": default_sources,
+        "target": int(default_target) if default_target else None,
+    }
 
 
-def save_sources(sources: list) -> None:
-    try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump({"sources": sources}, f, indent=2)
-    except Exception as exc:
-        print(f"Save sources warning: {exc}")
+def save_config(cfg: dict):
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(cfg, f)
 
 
-SOURCE_CHANNELS = load_sources()
-recent_hindi = []
-recent_general = []
-resolved_owner_id = OWNER_ID
+config = load_config()
 
-userbot = Client(
-    "zk_news_userbot",
+user_app = Client(
+    "zk_user_forwarder",
     api_id=API_ID,
     api_hash=API_HASH,
     session_string=SESSION_STRING,
     in_memory=True,
 )
 
-controller_bot = Client(
-    "zk_news_bot",
+ctrl_bot = Client(
+    "zk_control_bot",
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
     in_memory=True,
 )
 
-
-def is_owner(message) -> bool:
-    if resolved_owner_id is None:
-        return True
-    if not message.from_user:
-        return True
-    return message.from_user.id == resolved_owner_id
+queue: asyncio.Queue = asyncio.Queue()
+album_buffers: dict[str, list] = {}
+album_timers: dict[str, asyncio.Task] = {}
 
 
-def is_source_chat(chat) -> bool:
-    if not chat or not SOURCE_CHANNELS:
-        return False
-    if chat.id in SOURCE_CHANNELS:
-        return True
-    if chat.username and chat.username.lower() in [str(c).lower() for c in SOURCE_CHANNELS]:
-        return True
-    return False
+def clean_caption(raw_caption: str | None) -> str:
+    if not raw_caption:
+        return ""
+    cleaned = re.sub(r"(?i)https?://\S+|t\.me/\S+|@\w+", "", raw_caption).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return (cleaned + BRAND_FOOTER).strip() if cleaned else BRAND_FOOTER.strip()
 
 
-def is_hindi_news(text: str) -> bool:
-    if re.search(r"[\u0900-\u097F]", text):
-        return True
-    low = text.lower()
-    return any(k in low for k in HINDI_KEYWORDS)
+# ---------------- BOT DM COMMANDS (NO SAVED MESSAGES) ----------------
 
-
-def normalize_text(text: str) -> str:
-    return re.sub(r"\W+", " ", text.lower()).strip()
-
-
-def is_duplicate(text: str, history: list) -> bool:
-    norm = normalize_text(text)
-    if not norm:
-        return True
-    for old in history:
-        if SequenceMatcher(None, norm, old).ratio() >= 0.70:
-            return True
-    return False
-
-
-def remember(text: str, history: list) -> None:
-    norm = normalize_text(text)
-    if norm:
-        history.append(norm)
-        while len(history) > 30:
-            history.pop(0)
-
-
-@controller_bot.on_message(filters.private & filters.command(["start", "help"], prefixes=["/", "."]))
-async def cmd_start(client, message):
-    if not is_owner(message):
-        return
+@ctrl_bot.on_message(filters.private & filters.user(OWNER_ID) & filters.command("start"))
+async def start_cmd(client, message):
     await message.reply_text(
-        "🤖 **Anime News Forwarder Commands**\n\n"
-        "• `/addsource <id_ya_@username>` — Source channel add karein\n"
-        "• `/delsource <id_ya_@username>` — Source channel hatayein\n"
-        "• `/listsources` — Saare source channels dekhein\n"
-        "• `/status` — Targets aur sources ka status dekhein\n\n"
-        f"🇮🇳 Hindi News: `{HINDI_TARGET}`\n"
-        f"📰 Baaki Saari News: `{GENERAL_TARGET}`"
+        "ZK Forward Controller Ready.\n\n"
+        "/addsource -100...\n"
+        "/remsource -100...\n"
+        "/settarget -100...\n"
+        "/channels"
     )
 
 
-@controller_bot.on_message(filters.private & filters.command(["addsource"], prefixes=["/", "."]))
-async def cmd_add_source(client, message):
-    if not is_owner(message):
-        return
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2:
-        await message.reply_text("❌ Use: `/addsource -1001234567890` ya `/addsource @channel`")
-        return
-    new_items = parse_channel_list(parts[1])
-    if not new_items:
-        await message.reply_text("❌ Valid channel ID ya `@username` daalen.")
-        return
-    added = []
-    for item in new_items:
-        if item not in SOURCE_CHANNELS:
-            SOURCE_CHANNELS.append(item)
-            added.append(str(item))
-    save_sources(SOURCE_CHANNELS)
-    await message.reply_text(
-        f"✅ Added: {', '.join(added) if added else 'Already in list'}\n"
-        f"📡 Total Sources: `{len(SOURCE_CHANNELS)}`"
-    )
-
-
-@controller_bot.on_message(filters.private & filters.command(["delsource"], prefixes=["/", "."]))
-async def cmd_del_source(client, message):
-    if not is_owner(message):
-        return
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2:
-        await message.reply_text("❌ Use: `/delsource -1001234567890`")
-        return
-    target = parse_channel(parts[1])
-    if target in SOURCE_CHANNELS:
-        SOURCE_CHANNELS.remove(target)
-        save_sources(SOURCE_CHANNELS)
-        await message.reply_text(f"🗑️ Removed: `{target}`")
-    else:
-        await message.reply_text(f"⚠️ `{target}` list mein nahi mila.")
-
-
-@controller_bot.on_message(filters.private & filters.command(["listsources"], prefixes=["/", "."]))
-async def cmd_list_sources(client, message):
-    if not is_owner(message):
-        return
-    if not SOURCE_CHANNELS:
-        await message.reply_text("📭 Abhi koi source channel add nahi hai. `/addsource` se add karein.")
-        return
-    lines = "\n".join(f"• `{s}`" for s in SOURCE_CHANNELS)
-    await message.reply_text(f"📡 **Source Channels ({len(SOURCE_CHANNELS)}):**\n{lines}")
-
-
-@controller_bot.on_message(filters.private & filters.command(["status"], prefixes=["/", "."]))
-async def cmd_status(client, message):
-    if not is_owner(message):
-        return
-    await message.reply_text(
-        f"✅ **Status**\n"
-        f"📡 Sources: `{len(SOURCE_CHANNELS)}`\n"
-        f"🇮🇳 Hindi Target: `{HINDI_TARGET}`\n"
-        f"📰 General/All Target: `{GENERAL_TARGET}`"
-    )
-
-
-@userbot.on_message(filters.channel)
-async def on_channel_news(client, message):
-    if not is_source_chat(message.chat):
-        return
-
-    raw_text = (message.text or message.caption or "").strip()
-    if is_hindi_news(raw_text):
-        target = HINDI_TARGET
-        history = recent_hindi
-    else:
-        target = GENERAL_TARGET
-        history = recent_general
-
-    if is_duplicate(raw_text, history):
-        return
-
+@ctrl_bot.on_message(filters.private & filters.user(OWNER_ID) & filters.command("addsource"))
+async def add_source_cmd(client, message):
+    if len(message.command) < 2:
+        return await message.reply_text("Usage: /addsource -1001234567890")
     try:
-        if message.photo:
-            await client.send_photo(
-                chat_id=target,
-                photo=message.photo.file_id,
-                caption=raw_text or None,
-            )
-        elif message.video:
-            await client.send_video(
-                chat_id=target,
-                video=message.video.file_id,
-                caption=raw_text or None,
-            )
-        elif message.animation:
-            await client.send_animation(
-                chat_id=target,
-                animation=message.animation.file_id,
-                caption=raw_text or None,
-            )
-        elif raw_text:
-            await client.send_message(chat_id=target, text=raw_text)
-        else:
-            return
+        cid = int(message.command[1])
+    except ValueError:
+        return await message.reply_text("Valid numeric ID daalein (-100...).")
 
-        remember(raw_text, history)
-        print(f"Sent news from {message.chat.id} -> {target}")
-    except Exception as exc:
-        print(f"Send error to {target}: {exc}")
+    if cid not in config["sources"]:
+        config["sources"].append(cid)
+        save_config(config)
+        await message.reply_text(f"Added source: {cid}")
+    else:
+        await message.reply_text(f"Source {cid} pehle se list mein hai.")
 
 
-async def _handle_health(reader, writer):
+@ctrl_bot.on_message(filters.private & filters.user(OWNER_ID) & filters.command("remsource"))
+async def rem_source_cmd(client, message):
+    if len(message.command) < 2:
+        return await message.reply_text("Usage: /remsource -1001234567890")
     try:
-        await reader.read(1024)
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK"
-        )
-        await writer.drain()
-    except Exception:
-        pass
-    finally:
+        cid = int(message.command[1])
+    except ValueError:
+        return await message.reply_text("Valid numeric ID daalein.")
+
+    if cid in config["sources"]:
+        config["sources"].remove(cid)
+        save_config(config)
+        await message.reply_text(f"Removed source: {cid}")
+    else:
+        await message.reply_text(f"Source {cid} list mein nahi mila.")
+
+
+@ctrl_bot.on_message(filters.private & filters.user(OWNER_ID) & filters.command("settarget"))
+async def set_target_cmd(client, message):
+    if len(message.command) < 2:
+        return await message.reply_text("Usage: /settarget -1009876543210")
+    try:
+        cid = int(message.command[1])
+    except ValueError:
+        return await message.reply_text("Valid numeric ID daalein.")
+
+    config["target"] = cid
+    save_config(config)
+    await message.reply_text(f"Target set to: {cid}")
+
+
+@ctrl_bot.on_message(filters.private & filters.user(OWNER_ID) & filters.command("channels"))
+async def list_channels_cmd(client, message):
+    sources_text = "\n".join(f"- {s}" for s in config["sources"]) or "None"
+    target_text = str(config["target"]) if config["target"] else "Not set"
+    await message.reply_text(f"Target: {target_text}\n\nSources:\n{sources_text}")
+
+
+# ---------------- USERBOT CLEAN AUTO-COPY (NO FORWARD TAG) ----------------
+
+async def flush_album(group_id: str, from_chat_id: int):
+    await asyncio.sleep(1.5)
+    messages = album_buffers.pop(group_id, [])
+    album_timers.pop(group_id, None)
+    if messages:
+        await queue.put(("album", from_chat_id, messages))
+
+
+@user_app.on_message(filters.channel)
+async def on_channel_message(client, message):
+    if message.chat.id not in config["sources"]:
+        return
+    if not config["target"] or message.has_protected_content:
+        return
+
+    if message.media_group_id:
+        gid = f"{message.chat.id}_{message.media_group_id}"
+        album_buffers.setdefault(gid, []).append(message)
+        if gid not in album_timers:
+            album_timers[gid] = asyncio.create_task(flush_album(gid, message.chat.id))
+        return
+
+    await queue.put(("single", message.chat.id, message))
+
+
+async def worker():
+    while True:
+        kind, from_chat_id, payload = await queue.get()
+        target = config["target"]
+        if not target:
+            queue.task_done()
+            continue
+
         try:
-            writer.close()
-            await writer.wait_closed()
-        except Exception:
-            pass
+            await asyncio.sleep(random.uniform(3.0, 7.0))
+
+            if kind == "album":
+                messages = sorted(payload, key=lambda m: m.id)
+                first_caption = clean_caption(
+                    next((m.caption for m in messages if m.caption), None)
+                )
+                await user_app.copy_media_group(
+                    chat_id=target,
+                    from_chat_id=from_chat_id,
+                    message_ids=[m.id for m in messages],
+                )
+                if first_caption:
+                    await user_app.send_message(
+                        target,
+                        first_caption,
+                        disable_web_page_preview=True,
+                    )
+            else:
+                msg = payload
+                if msg.text:
+                    await user_app.send_message(
+                        target,
+                        clean_caption(msg.text),
+                        disable_web_page_preview=True,
+                    )
+                else:
+                    await msg.copy(
+                        target,
+                        caption=clean_caption(msg.caption),
+                    )
+        except FloodWait as e:
+            await asyncio.sleep(e.value + 5)
+            await queue.put((kind, from_chat_id, payload))
+        except Exception as err:
+            print(f"Copy error from {from_chat_id}: {err}")
+        finally:
+            queue.task_done()
 
 
-async def start_health():
-    if PORT <= 0:
-        return None
-    server = await asyncio.start_server(_handle_health, "0.0.0.0", PORT)
-    return server
+# ---------------- RENDER HEALTH CHECK ----------------
+
+async def health_handler(request):
+    return web.Response(text="OK")
+
+
+async def start_web_server():
+    web_app = web.Application()
+    web_app.router.add_get("/", health_handler)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
 
 
 async def main():
-    global resolved_owner_id
-    server = await start_health()
-    await controller_bot.start()
-    print("BOT_STARTED")
-
-    try:
-        await userbot.start()
-        me = await userbot.get_me()
-        if resolved_owner_id is None and me:
-            resolved_owner_id = me.id
-        print(f"USERBOT_STARTED (@{me.username or me.id})")
-    except Exception as exc:
-        print(f"USERBOT_ERROR: {exc}")
-
-    try:
-        await idle()
-    finally:
-        for c in (controller_bot, userbot):
-            try:
-                if c.is_connected:
-                    await c.stop()
-            except Exception:
-                pass
-        if server is not None:
-            server.close()
-            await server.wait_closed()
+    await start_web_server()
+    await user_app.start()
+    await ctrl_bot.start()
+    asyncio.create_task(worker())
+    print("Userbot + Control Bot running...")
+    await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    loop.run_until_complete(main())
