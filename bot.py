@@ -19,7 +19,7 @@ OWNER_ID = int(os.environ["OWNER_ID"])
 PORT = int(os.environ.get("PORT", "8080"))
 
 CONFIG_FILE = "channels.json"
-BRAND_FOOTER = "\n\n— @ZyphorKagex | ZK Dubbing Studio"
+BRAND_FOOTER = "\n\n❗𝕁𝕠𝕚𝕟 ℕ𝕠𝕨 :- @zyphorkagex"
 
 
 def load_config() -> dict:
@@ -72,10 +72,10 @@ album_timers: dict[str, asyncio.Task] = {}
 
 def clean_caption(raw_caption: str | None) -> str:
     if not raw_caption:
-        return ""
+        return BRAND_FOOTER.strip()
     cleaned = re.sub(r"(?i)https?://\S+|t\.me/\S+|@\w+", "", raw_caption).strip()
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return (cleaned + BRAND_FOOTER).strip() if cleaned else BRAND_FOOTER.strip()
+    return f"{cleaned}{BRAND_FOOTER}".strip() if cleaned else BRAND_FOOTER.strip()
 
 
 async def warmup_peers():
@@ -234,17 +234,20 @@ async def worker():
                 first_caption = clean_caption(
                     next((m.caption for m in messages if m.caption), None)
                 )
-                await user_app.copy_media_group(
+                copied = await user_app.copy_media_group(
                     chat_id=target,
                     from_chat_id=from_chat_id,
                     message_ids=[m.id for m in messages],
                 )
-                if first_caption:
-                    await user_app.send_message(
-                        target,
-                        first_caption,
-                        disable_web_page_preview=True,
-                    )
+                if copied and first_caption:
+                    try:
+                        await user_app.edit_message_caption(
+                            chat_id=target,
+                            message_id=copied[0].id,
+                            caption=first_caption,
+                        )
+                    except Exception as edit_err:
+                        print(f"[ALBUM CAPTION WARN] {edit_err}")
                 print(f"[COPIED ALBUM] {from_chat_id} -> {target} ({len(messages)} items)")
             else:
                 msg = payload
