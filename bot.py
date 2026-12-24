@@ -156,7 +156,11 @@ def restyle_schedule(raw_text: str) -> str:
     current: dict | None = None
 
     for ln in lines:
-        if "ANIME SCHEDULE" in ln.upper() or "END OF TODAY" in ln.upper() or re.match(r"^[╔╚═《✦]+.*$", ln):
+        if (
+            "ANIME SCHEDULE" in ln.upper()
+            or "END OF TODAY" in ln.upper()
+            or re.match(r"^[╔╚═《✦]+.*$", ln)
+        ):
             continue
 
         item = re.sub(r"^[╟╙]─\s*", "", ln).strip()
