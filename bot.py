@@ -19,10 +19,10 @@ from pyrogram.errors import FloodWait
 
 API_ID = int(os.environ.get("API_ID", "39689169"))
 API_HASH = os.environ.get("API_HASH", "de063bec4d4c50debd6ba806b6143787")
-SESSION_STRING = os.environ["SESSION_STRING"]
+SESSION_STRING = os.environ["SESSION_STRING"].strip()
 BOT_TOKEN = os.environ.get(
-    "BOT_TOKEN", "9084481564:AAEVykhgeVWK49WW5CYnrMYisLRQbzj9lU0"
-)
+    "BOT_TOKEN", "9253101395:AAHDD83rH-RCjT8ZGabajWD4kIG4FVuS8nE"
+).strip()
 OWNER_ID = int(os.environ["OWNER_ID"])
 PORT = int(os.environ.get("PORT", "8080"))
 
